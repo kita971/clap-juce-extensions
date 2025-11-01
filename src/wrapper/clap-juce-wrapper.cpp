@@ -9,6 +9,7 @@
 #endif
 
 #include <memory>
+#include <vector>
 #include <unordered_map>
 #include <unordered_set>
 #include <algorithm>
@@ -42,6 +43,8 @@ JUCE_BEGIN_IGNORE_WARNINGS_MSVC(4100 4127 4244)
 #include <clap/helpers/host-proxy.hxx>
 #include <clap/helpers/plugin.hh>
 #include <clap/helpers/plugin.hxx>
+#include <clap/ext/audio-ports.h>
+#include <clap/ext/audio-ports-config.h>
 
 #if CLAP_VERSION_LT(1, 2, 0)
 static_assert(false, "CLAP juce wrapper requires at least clap 1.2.0");
@@ -402,6 +405,7 @@ class ClapJuceWrapper : public clap::helpers::Plugin<
     clap_juce_extensions::clap_properties *processorAsClapProperties{nullptr};
     clap_juce_extensions::clap_juce_audio_processor_capabilities *processorAsClapExtensions{
         nullptr};
+    const clap_host_audio_ports_config_t *hostAudioPortsConfig{nullptr};
 
     bool usingLegacyParameterAPI{false};
 
@@ -470,6 +474,9 @@ class ClapJuceWrapper : public clap::helpers::Plugin<
                 return _host.host()->get_extension(_host.host(), name);
             };
         }
+
+        hostAudioPortsConfig = static_cast<const clap_host_audio_ports_config_t *>(
+            _host.host()->get_extension(_host.host(), CLAP_EXT_AUDIO_PORTS_CONFIG));
 
         const bool forceLegacyParamIDs = false;
 
@@ -946,6 +953,7 @@ class ClapJuceWrapper : public clap::helpers::Plugin<
 
   public:
     bool implementsAudioPorts() const noexcept override { return true; }
+    bool implementsAudioPortsConfig() const noexcept override { return true; }
     uint32_t audioPortsCount(bool isInput) const noexcept override
     {
         return (uint32_t)processor->getBusCount(isInput);
@@ -954,13 +962,13 @@ class ClapJuceWrapper : public clap::helpers::Plugin<
     bool audioPortsInfo(uint32_t index, bool isInput,
                         clap_audio_port_info *info) const noexcept override
     {
-        // For now hardcode to stereo out. Fix this obviously.
+        // Wide-band support: follow JUCE bus definitions for channel configuration
         const auto bus = processor->getBus(isInput, (int)index);
-        const auto busDefaultLayout = bus->getDefaultLayout();
+        auto busLayout = bus->getCurrentLayout();
+        if (busLayout.isDisabled())
+            busLayout = bus->getDefaultLayout();
 
-        // For now we only support mono or stereo buses
-        jassert(busDefaultLayout == juce::AudioChannelSet::mono() ||
-                busDefaultLayout == juce::AudioChannelSet::stereo());
+        const auto channelCount = static_cast<uint32_t>(busLayout.size());
 
         auto getPortID = [](bool isPortInput, uint32_t portIndex) {
             return (isPortInput ? 1 << 15 : 1) + portIndex;
@@ -999,29 +1007,190 @@ class ClapJuceWrapper : public clap::helpers::Plugin<
             info->in_place_pair = CLAP_INVALID_ID;
         }
 
-        info->channel_count = (uint32_t)busDefaultLayout.size();
+        // Use the actual channel count from current bus layout instead of default
+        info->channel_count = channelCount;
 
-        if (busDefaultLayout == juce::AudioChannelSet::mono())
+        // Determine CLAP port type based on actual bus layout (not default)
+        if (busLayout == juce::AudioChannelSet::mono())
             info->port_type = CLAP_PORT_MONO;
-        else if (busDefaultLayout == juce::AudioChannelSet::stereo())
+        else if (busLayout == juce::AudioChannelSet::stereo())
             info->port_type = CLAP_PORT_STEREO;
         else
-            jassertfalse; // @TODO: implement CLAP_PORT_SURROUND and CLAP_PORT_AMBISONIC through
-                          // extensions
+        {
+            info->port_type = nullptr; // arbitrary layout for discrete channel sets
+        }
 
         return true;
     }
+
+    // Configuration structure for audio ports config extension
+    // Supports mono to multi-channel discrete configurations
+    struct AudioPortsConfiguration
+    {
+        uint32_t id;
+        juce::AudioChannelSet inputLayout;
+        juce::AudioChannelSet outputLayout;
+    };
+
+    // Generate all supported audio configurations (1-128 channels)
+    // Creates discrete layouts for channels > 2, standard mono/stereo for 1-2
+    // Note: Currently limited to 128 channels, but JUCE/CLAP support higher counts
+    static std::vector<AudioPortsConfiguration> createAvailableConfigurations()
+    {
+        auto createConfig = [](uint32_t configId, const juce::AudioChannelSet& layout)
+        {
+            return AudioPortsConfiguration{ configId, layout, layout };
+        };
+
+        // Pre-allocate space for configurations (currently 128 max)
+        std::vector<AudioPortsConfiguration> configs;
+        configs.reserve(128);
+
+        // Generate configurations from 1 to 128 channels
+        // TODO: Consider making this configurable or dynamic based on processor capabilities
+        for (uint32_t channels = 1; channels <= 128; ++channels)
+        {
+            juce::AudioChannelSet layout;
+
+            // Use standard layouts for mono/stereo, discrete for higher channel counts
+            if (channels == 1)
+                layout = juce::AudioChannelSet::mono();
+            else if (channels == 2)
+                layout = juce::AudioChannelSet::stereo();
+            else
+                layout = juce::AudioChannelSet::discreteChannels(static_cast<int>(channels));
+
+            configs.push_back(createConfig(channels - 1, layout));
+        }
+        return configs;
+    }
+
+    // Convert our internal configuration to CLAP audio ports config structure
+    void writePortConfig(const AudioPortsConfiguration& entry, clap_audio_ports_config& config) const
+    {
+        config.id = entry.id;
+
+        // Use layout description as configuration name for host display
+        const auto description = entry.inputLayout.getDescription();
+        juce::String configName = description;
+        configName.copyToUTF8(config.name, CLAP_NAME_SIZE);
+
+        // Single bus configuration with main input/output
+        config.input_port_count = 1;
+        config.output_port_count = 1;
+        config.has_main_input = true;
+        config.has_main_output = true;
+        // Set actual channel counts from the configuration
+        config.main_input_channel_count = static_cast<uint32_t>(entry.inputLayout.size());
+        config.main_output_channel_count = static_cast<uint32_t>(entry.outputLayout.size());
+
+        // Infer CLAP port types (mono/stereo/null for discrete)
+        config.main_input_port_type = inferClapPortType(entry.inputLayout);
+        config.main_output_port_type = inferClapPortType(entry.outputLayout);
+    }
+
+    // Apply configuration to the JUCE processor
+    // Returns false if the processor rejects the layout
+    bool applyConfiguration(const AudioPortsConfiguration& config) noexcept
+    {
+        // Get current layout and modify only enabled buses
+        auto layout = processor->getBusesLayout();
+        if (!layout.getMainInputChannelSet().isDisabled())
+            layout.getChannelSet(true, 0) = config.inputLayout;
+        if (!layout.getMainOutputChannelSet().isDisabled())
+            layout.getChannelSet(false, 0) = config.outputLayout;
+
+        // Try to apply the new layout to the processor
+        if (!processor->setBusesLayout(layout))
+            return false;
+
+        return true;
+    }
+
+    // Helper to convert JUCE channel set to CLAP port type
+    // Returns nullptr for discrete layouts (no specific CLAP type)
+    static const char* inferClapPortType(const juce::AudioChannelSet& layout) noexcept
+    {
+        if (layout == juce::AudioChannelSet::mono())
+            return CLAP_PORT_MONO;
+        if (layout == juce::AudioChannelSet::stereo())
+            return CLAP_PORT_STEREO;
+        return nullptr;
+    }
+
+    // Pre-computed list of all available configurations
+    // Initialized once and reused for all config queries
+    const std::vector<AudioPortsConfiguration> availableConfigurations = createAvailableConfigurations();
+
+    // Return total number of available configurations
+    // Currently returns 128 (1-128 channels), but this could be dynamic
     uint32_t audioPortsConfigCount() const noexcept override
     {
-        DBG("audioPortsConfigCount CALLED - returning 0");
-        return 0;
+        return static_cast<uint32_t>(availableConfigurations.size());
     }
-    bool audioPortsGetConfig(uint32_t /*index*/,
-                             clap_audio_ports_config * /*config*/) const noexcept override
+
+    // Get configuration details by index for host enumeration
+    bool audioPortsGetConfig(uint32_t index,
+                             clap_audio_ports_config *config) const noexcept override
     {
-        return false;
+        // Safety check for null pointer
+        if (config == nullptr)
+            return false;
+
+        // Bounds check for valid configuration index
+        if (index >= availableConfigurations.size())
+            return false;
+
+        // Retrieve the configuration and convert to CLAP format
+        const auto& entry = availableConfigurations.at(static_cast<size_t>(index));
+        writePortConfig(entry, *config);
+        return true;
     }
-    bool audioPortsSetConfig(clap_id /*configId*/) noexcept override { return false; }
+
+    // Apply a new audio configuration selected by the host
+    bool audioPortsSetConfig(clap_id configId) noexcept override
+    {
+        // Find the requested configuration by ID
+        const auto match = std::find_if(availableConfigurations.begin(), availableConfigurations.end(),
+            [configId](const AudioPortsConfiguration& config)
+            {
+                return config.id == configId;
+            });
+
+        // Early exit if the requested configuration is unavailable
+        if (match == availableConfigurations.end())
+        {
+            return false;
+        }
+
+        // Abort if applying the configuration fails for any reason
+        if (!applyConfiguration(*match))
+        {
+            return false;
+        }
+
+        // Notify host about the configuration change
+        // Try the dedicated audio ports config extension first
+        if (hostAudioPortsConfig != nullptr)
+        {
+            hostAudioPortsConfig->rescan(_host.host());
+        }
+        // Fall back to basic audio ports rescan with comprehensive flags
+        else if (_host.canUseAudioPorts())
+        {
+            // CLAP 1.2 defines individual rescan flags but not an ALL constant.
+            // Combine the ones relevant to host pin matrices.
+            constexpr uint32_t flags = CLAP_AUDIO_PORTS_RESCAN_NAMES
+                                     | CLAP_AUDIO_PORTS_RESCAN_FLAGS
+                                     | CLAP_AUDIO_PORTS_RESCAN_CHANNEL_COUNT
+                                     | CLAP_AUDIO_PORTS_RESCAN_PORT_TYPE
+                                     | CLAP_AUDIO_PORTS_RESCAN_IN_PLACE_PAIR
+                                     | CLAP_AUDIO_PORTS_RESCAN_LIST;
+            _host.audioPortsRescan(flags);
+        }
+
+        return true;
+    }
 
     bool implementsNotePorts() const noexcept override { return true; }
     uint32_t notePortsCount(bool is_input) const noexcept override

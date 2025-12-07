@@ -20,7 +20,7 @@
 #include <juce_core/system/juce_TargetPlatform.h>
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_gui_basics/juce_gui_basics.h>
-#include <juce_audio_processors/format_types/juce_LegacyAudioParameter.cpp>
+#include <juce_audio_processors_headless/format_types/juce_LegacyAudioParameter.h>
 
 #if JUCE_VERSION >= 0x070006
 #include <juce_audio_plugin_client/detail/juce_IncludeSystemHeaders.h>
@@ -1348,7 +1348,9 @@ class ClapJuceWrapper : public clap::helpers::Plugin<
             }
             if (clapTrackInfo.flags & CLAP_TRACK_INFO_HAS_TRACK_COLOR)
             {
-                juceTrackInfo.colour = clapColourToJUCEColour(clapTrackInfo.color);
+                // JUCE 8.0.11: TrackProperties uses colourARGB (uint32) instead of colour (Colour)
+                auto clapColour = clapColourToJUCEColour(clapTrackInfo.color);
+                juceTrackInfo.colourARGB = clapColour.getARGB();
             }
 
             processor->updateTrackProperties(juceTrackInfo);

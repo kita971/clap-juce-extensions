@@ -1743,6 +1743,29 @@ class ClapJuceWrapper : public clap::helpers::Plugin<
         int currentEvent = 0;
         int nextEventTime = numSamples;
 
+        // Send all sample-accurate parameter change events to the processor for interpolation
+        // (Similar to VST3's IParameterChanges handling)
+        processor->clearSampleAccurateParameterEvents();
+        for (int i = 0; i < numEvents; ++i)
+        {
+            auto event = events->get(events, (uint32_t)i);
+            if (event->space_id == CLAP_CORE_EVENT_SPACE_ID &&
+                event->type == CLAP_EVENT_PARAM_VALUE)
+            {
+                auto paramEvent = reinterpret_cast<const clap_event_param_value *>(event);
+                auto *jp = static_cast<JUCEParameterVariant *>(paramEvent->cookie);
+                if (!jp)
+                    jp = findVariantByParamId(paramEvent->param_id);
+                if (jp && jp->processorParam)
+                {
+                    int paramIndex = jp->processorParam->getParameterIndex();
+                    int sampleOffset = (int)paramEvent->header.time;
+                    float normalizedValue = (float)paramEvent->value;
+                    processor->handleSampleAccurateParameterChange(paramIndex, sampleOffset, normalizedValue);
+                }
+            }
+        }
+
         if (numEvents > 0) // get timestamp for first event
         {
             auto event = events->get(events, 0);
